@@ -12,6 +12,7 @@ from estate_tour_rank.district_mix_quota.service import DistrictMixQuotaService
 from estate_tour_rank.estate_rank_trace.service import EstateRankTraceService
 from estate_tour_rank.listing_value_scorer.service import ListingValueScorerService
 from estate_tour_rank.price_drop_freshness.service import PriceDropFreshnessService
+from estate_tour_rank.tour_batch_dispatch import TourBatchDispatchService
 from estate_tour_rank.tour_strategy_registry.service import TourStrategyRegistryService
 
 
@@ -51,13 +52,22 @@ class EstateTourOrchestrator:
         cfg = Path(strategy_file) if strategy_file is not None else resolve_strategy_file()
         self.strategy_registry.bootstrap_file(cfg)
 
-    def sort_listings_pool(
+        # Eighth subsystem: peak-hour mixed-batch tour order dispatch (混批排单).
+        self.batch_dispatch = TourBatchDispatchService(self)
+
+    def rank_pool_document(
         self,
         pool_doc: dict[str, Any],
-        strategy_id: str = "urban_buyer_primary",
+        bundle: Any,
         persist_trace: bool = True,
     ) -> dict[str, Any]:
-        bundle = self.strategy_registry.current_strategy(strategy_id)
+        """Run the full M1-M7 ranking pipeline for one pool under a fixed bundle.
+
+        This is the single canonical per-order path used by both the standalone
+        ``sort_listings_pool`` API and the mixed-batch engine, guaranteeing that a
+        batch order's scores and ranking are identical to a standalone scheduling
+        call under the same strategy snapshot.
+        """
         trace_req_id = str(pool_doc.get("trace_req_id", "tour-req-adhoc"))
         now_ts = int(pool_doc.get("now_ts", 0))
         slate_size = int(pool_doc.get("slate_size", bundle.district_quota.slate_size))
@@ -135,6 +145,59 @@ class EstateTourOrchestrator:
             },
         }
 
+    def sort_listings_pool(
+        self,
+        pool_doc: dict[str, Any],
+        strategy_id: str = "urban_buyer_primary",
+        persist_trace: bool = True,
+    ) -> dict[str, Any]:
+        bundle = self.strategy_registry.current_strategy(strategy_id)
+        return self.rank_pool_document(pool_doc, bundle, persist_trace=persist_trace)
+
+    def dispatch_mixed_batch(
+        self,
+        batch_doc: dict[str, Any],
+        *,
+        decision_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a shuffled mixed batch of tour orders with rollback-safe ledgering.
+
+        Returns the JSON-safe ``BatchDispatchReport`` mapping; each order result carries
+        the full standalone-equivalent ranking plus its admission/ledger decision.
+        """
+        report = self.batch_dispatch.dispatch_batch(batch_doc, decision_ts=decision_ts)
+        return report.to_dict()
+
+    # Common aliases for the mixed-batch entry point.
+    def run_mixed_batch(self, batch_doc: dict[str, Any], *, decision_ts: int | None = None) -> dict[str, Any]:
+        return self.dispatch_mixed_batch(batch_doc, decision_ts=decision_ts)
+
+    def mixed_batch_dispatch(self, batch_doc: dict[str, Any], *, decision_ts: int | None = None) -> dict[str, Any]:
+        return self.dispatch_mixed_batch(batch_doc, decision_ts=decision_ts)
+
+    def dispatch_batch(self, batch_doc: dict[str, Any], *, decision_ts: int | None = None) -> dict[str, Any]:
+        return self.dispatch_mixed_batch(batch_doc, decision_ts=decision_ts)
+
+    def dispatch_orders(
+        self,
+        orders: list[dict[str, Any]],
+        *,
+        batch_id: str = "batch-orders",
+        strategy_id: str = "urban_buyer_primary",
+        decision_ts: int | None = None,
+        now_ts: int | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a bare list of order documents (wrapped into a mixed batch)."""
+        batch_doc: dict[str, Any] = {
+            "batch_id": batch_id,
+            "strategy_id": strategy_id,
+            "orders": list(orders),
+        }
+        if now_ts is not None:
+            batch_doc["now_ts"] = now_ts
+            batch_doc["dispatch_now_ts"] = now_ts
+        return self.dispatch_mixed_batch(batch_doc, decision_ts=decision_ts)
+
     def run_sample_pool(self, filename: str) -> dict[str, Any]:
         doc = read_json_mapping(resolve_sample_dir() / filename)
         return self.sort_listings_pool(doc)
@@ -142,6 +205,7 @@ class EstateTourOrchestrator:
 
 __all__ = [
     "EstateTourOrchestrator",
+    "TourBatchDispatchService",
     "resolve_sample_dir",
     "resolve_strategy_file",
 ]

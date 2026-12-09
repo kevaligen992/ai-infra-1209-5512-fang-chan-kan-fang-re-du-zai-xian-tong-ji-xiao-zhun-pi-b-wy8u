@@ -12,19 +12,25 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from estate_tour_rank import EstateTourOrchestrator, resolve_strategy_file
-from estate_tour_rank.core.tour_persistence import ListingPayloadError, OptimisticRevisionCollision
+from estate_tour_rank.core.tour_persistence import (
+    EstateRankException,
+    ListingPayloadError,
+    OptimisticRevisionCollision,
+)
 
 
 DECLARED_ROUTES: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz"},
     {"method": "GET", "path": "/routes"},
     {"method": "POST", "path": "/api/v1/tours/sort"},
+    {"method": "POST", "path": "/api/v1/tours/batch-dispatch"},
     {"method": "POST", "path": "/api/v1/tours/calibrate"},
     {"method": "GET", "path": "/api/v1/strategy/active"},
     {"method": "POST", "path": "/api/v1/strategy/bump"},
     {"method": "POST", "path": "/api/v1/strategy/rollback"},
     {"method": "GET", "path": "/api/v1/strategy/revisions"},
     {"method": "GET", "path": "/api/v1/traces/recent"},
+    {"method": "GET", "path": "/api/v1/dispatch/orders"},
 ]
 
 
@@ -75,6 +81,13 @@ class EstateRequestHandler(BaseHTTPRequestHandler):
                 case ("POST", ("api", "v1", "tours", "sort")):
                     sid = str(body.get("strategy_id", "urban_buyer_primary"))
                     self._write_json(HTTPStatus.OK, orch.sort_listings_pool(body, strategy_id=sid))
+                case ("POST", ("api", "v1", "tours", "batch-dispatch")):
+                    decision_ts = body.get("decision_ts")
+                    batch_report = orch.dispatch_mixed_batch(
+                        body,
+                        decision_ts=int(decision_ts) if decision_ts is not None else None,
+                    )
+                    self._write_json(HTTPStatus.OK, batch_report)
                 case ("POST", ("api", "v1", "tours", "calibrate")):
                     rep = orch.value_scorer.calibrate_tau(list(body.get("records", [])))
                     self._write_json(HTTPStatus.OK, {"calibration_report": asdict(rep)})
@@ -103,11 +116,21 @@ class EstateRequestHandler(BaseHTTPRequestHandler):
                     limit = int(query.get("limit", ["20"])[0])
                     traces = [asdict(t) for t in orch.trace_service.recent_traces(limit=limit)]
                     self._write_json(HTTPStatus.OK, {"traces": traces})
+                case ("GET", ("api", "v1", "dispatch", "orders")):
+                    batch_id = query.get("batch_id", [None])[0]
+                    limit = int(query.get("limit", ["50"])[0])
+                    decisions = [
+                        d.to_dict()
+                        for d in orch.batch_dispatch.recent_decisions(
+                            batch_id=batch_id, limit=limit
+                        )
+                    ]
+                    self._write_json(HTTPStatus.OK, {"orders": decisions})
                 case _:
                     self._write_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "path": parsed.path})
         except OptimisticRevisionCollision as exc:
             self._write_json(HTTPStatus.CONFLICT, {"error": "revision_conflict", "detail": str(exc)})
-        except (ListingPayloadError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        except (EstateRankException, ListingPayloadError, ValueError, KeyError, json.JSONDecodeError) as exc:
             self._write_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_payload", "detail": str(exc)})
 
     def do_GET(self) -> None:

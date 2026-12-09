@@ -53,19 +53,57 @@ class CompoundDedupConfig:
 class DistrictQuotaConfig:
     slate_size: int
     submarket_shares: dict[str, float] = field(default_factory=dict)
+    # Explicitly disabled quota line keys (e.g. a submarket quota switched off by a rollback).
+    disabled_quota_keys: tuple[str, ...] = ()
+    # Rich quota line definitions: {"core_school": {"enabled": True, "share": 0.4}}.
+    quota_lines: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_obj(cls, raw: dict[str, Any]) -> "DistrictQuotaConfig":
         shares = {str(k): max(0.0, float(v)) for k, v in dict(raw.get("submarket_shares", {})).items()}
+        disabled: set[str] = set()
+        for key in list(raw.get("disabled_submarkets", []) or []) + list(raw.get("disabled_quota_keys", []) or []):
+            disabled.add(str(key))
+        lines_raw = dict(raw.get("quota_lines", {}) or {})
+        quota_lines: dict[str, dict[str, Any]] = {}
+        for raw_key, line in lines_raw.items():
+            key = str(raw_key)
+            if isinstance(line, bool):
+                quota_lines[key] = {"enabled": line}
+                if not line:
+                    disabled.add(key)
+            elif isinstance(line, dict):
+                quota_lines[key] = {str(lk): lv for lk, lv in line.items()}
+                if line.get("enabled") is False:
+                    disabled.add(key)
+                if "share" in line:
+                    try:
+                        shares[key] = max(0.0, float(line["share"]))
+                    except (TypeError, ValueError):
+                        pass
+            else:
+                try:
+                    quota_lines[key] = {"share": float(line)}
+                except (TypeError, ValueError):
+                    quota_lines[key] = {"enabled": bool(line)}
+        # A zero share means the line receives no slots and is treated as disabled by the
+        # dispatch admission gate (the M4 Hamilton allocator itself keeps its legacy behaviour).
+        for key, share in shares.items():
+            if share <= 0.0:
+                disabled.add(key)
         return cls(
             slate_size=max(0, int(raw.get("slate_size", 8))),
             submarket_shares=shares,
+            disabled_quota_keys=tuple(sorted(disabled)),
+            quota_lines=dict(sorted(quota_lines.items())),
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "slate_size": self.slate_size,
             "submarket_shares": dict(sorted(self.submarket_shares.items())),
+            "disabled_quota_keys": list(self.disabled_quota_keys),
+            "quota_lines": dict(sorted(self.quota_lines.items())),
         }
 
 
